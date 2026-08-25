@@ -15,6 +15,7 @@ import (
 
 	"telegram-pc-ai/internal/audit"
 	"telegram-pc-ai/internal/catalog"
+	"telegram-pc-ai/internal/jobs"
 	"telegram-pc-ai/internal/protocol"
 	"telegram-pc-ai/internal/security"
 	"telegram-pc-ai/internal/storage"
@@ -535,4 +536,179 @@ func partsOf(msg Message) []string {
 		out = append(out, string(raw))
 	}
 	return out
+}
+
+// stubJobStore is the minimum a jobs.Manager needs to hand out job numbers.
+type stubJobStore struct {
+	mu   sync.Mutex
+	jobs map[string]*jobs.Job
+	next int64
+}
+
+func newStubJobStore() *stubJobStore {
+	return &stubJobStore{jobs: map[string]*jobs.Job{}}
+}
+
+func (s *stubJobStore) CreateJob(_ context.Context, job *jobs.Job) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next++
+	job.Number = s.next
+	cp := *job
+	s.jobs[job.ID] = &cp
+	return nil
+}
+
+func (s *stubJobStore) LoadJob(_ context.Context, id string) (*jobs.Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job, ok := s.jobs[id]
+	if !ok {
+		return nil, jobs.ErrNotFound
+	}
+	cp := *job
+	return &cp, nil
+}
+
+func (s *stubJobStore) LoadJobByNumber(_ context.Context, _, number int64) (*jobs.Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, job := range s.jobs {
+		if job.Number == number {
+			cp := *job
+			return &cp, nil
+		}
+	}
+	return nil, jobs.ErrNotFound
+}
+
+func (s *stubJobStore) UpdateJob(_ context.Context, job *jobs.Job) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := *job
+	s.jobs[job.ID] = &cp
+	return nil
+}
+
+func (s *stubJobStore) ListJobs(context.Context, int64, bool, int) ([]*jobs.Job, error) {
+	return nil, nil
+}
+
+func (s *stubJobStore) ResetRunningJobs(context.Context) ([]*jobs.Job, error) { return nil, nil }
+
+func (s *stubJobStore) statusOf(number int64) string {
+	job, err := s.LoadJobByNumber(context.Background(), 0, number)
+	if err != nil {
+		return ""
+	}
+	return job.Status
+}
+
+// Submitting a background job must not block the turn. Waiting for the tap
+// would hold the user's only conversation slot for the life of the prompt,
+// which is exactly the deafness background jobs exist to remove.
+func TestBackgroundJobSubmissionDoesNotBlockTheTurn(t *testing.T) {
+	h := newHarness(t, []Message{
+		toolCallTurn("call_1", catalog.RunCommand,
+			`{"command":"go test ./...","working_directory":"/home/u/projects/app"}`),
+		{Role: RoleAssistant, Content: "Job 1 is waiting for your approval."},
+	})
+
+	store := newStubJobStore()
+	queue := jobs.NewMemoryQueue(4)
+	h.orch.jobs = jobs.NewManager(jobs.ManagerOptions{
+		Store: store, Queue: queue, BackgroundTools: []string{catalog.RunCommand},
+		MaxOutstanding: 5, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	// Nobody answers the prompt: the turn must finish anyway.
+	h.ui.answer = nil
+
+	done := make(chan *Result, 1)
+	go func() {
+		result, err := h.orch.Run(context.Background(), h.turn, h.ui)
+		if err != nil {
+			t.Errorf("Run returned %v", err)
+		}
+		done <- result
+	}()
+
+	select {
+	case result := <-done:
+		if result.Text != "Job 1 is waiting for your approval." {
+			t.Fatalf("answer = %q", result.Text)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the turn blocked waiting for the approval instead of returning")
+	}
+
+	if h.ui.approvalCount() != 1 {
+		t.Fatalf("%d prompts, want 1", h.ui.approvalCount())
+	}
+	if h.runner.callCount() != 0 {
+		t.Fatal("an unapproved job reached the PC")
+	}
+	if got := store.statusOf(1); got != jobs.StatusPendingApproval {
+		t.Fatalf("job status = %q, want pending_approval", got)
+	}
+
+	// The approval must survive the turn's end, so a later tap still works.
+	pending := h.approval.PendingForUser(h.turn.UserID)
+	if len(pending) != 1 {
+		t.Fatalf("%d approvals outstanding after the turn ended, want 1", len(pending))
+	}
+	if pending[0].JobNumber != 1 {
+		t.Fatalf("approval is not linked to the job: %+v", pending[0])
+	}
+}
+
+// The model must be told the job has not run, or it will summarise a result
+// that does not exist yet.
+func TestBackgroundJobTellsTheModelItHasNotRun(t *testing.T) {
+	h := newHarness(t, []Message{
+		toolCallTurn("call_1", catalog.RunCommand,
+			`{"command":"go test ./...","working_directory":"/home/u/projects/app"}`),
+		{Role: RoleAssistant, Content: "Waiting for your approval."},
+	})
+	h.orch.jobs = jobs.NewManager(jobs.ManagerOptions{
+		Store: newStubJobStore(), Queue: jobs.NewMemoryQueue(4),
+		BackgroundTools: []string{catalog.RunCommand}, MaxOutstanding: 5,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	h.ui.answer = nil
+
+	if _, err := h.orch.Run(context.Background(), h.turn, h.ui); err != nil {
+		t.Fatal(err)
+	}
+	transcript := h.gateway.lastTranscript()
+	if !transcriptHas(transcript, "awaiting_approval") {
+		t.Fatal("the model was not told the job is awaiting approval")
+	}
+	if !transcriptHas(transcript, "has NOT started") {
+		t.Fatal("the model was not told the job has not started")
+	}
+}
+
+// A tool that is not on the background list still runs inline, prompt and all.
+func TestNonBackgroundToolStillBlocksForApproval(t *testing.T) {
+	yes := true
+	h := newHarness(t, []Message{
+		toolCallTurn("call_1", catalog.WriteFile, `{"path":"/home/u/projects/app/x.yaml","content":"a"}`),
+		{Role: RoleAssistant, Content: "Written."},
+	}, func(h *harness) { h.ui.answer = &yes })
+	h.orch.jobs = jobs.NewManager(jobs.ManagerOptions{
+		Store: newStubJobStore(), Queue: jobs.NewMemoryQueue(4),
+		BackgroundTools: []string{catalog.RunCommand}, MaxOutstanding: 5,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	result, err := h.orch.Run(context.Background(), h.turn, h.ui)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "Written." {
+		t.Fatalf("answer = %q", result.Text)
+	}
+	if h.runner.callCount() != 1 {
+		t.Fatalf("the PC was called %d times, want 1", h.runner.callCount())
+	}
 }

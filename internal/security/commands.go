@@ -20,7 +20,7 @@ const (
 // DefaultAllowedCommands is the starting allow-list from the specification.
 var DefaultAllowedCommands = []string{
 	"go", "npm", "pnpm", "yarn", "bun", "git", "docker", "docker-compose",
-	"make", "pytest", "cargo", "node", "python3", "gradle", "mvn",
+	"make", "pytest", "cargo", "node", "python3", "gradle", "mvn", "mkdir",
 }
 
 // DefaultBlockedCommands can never be run, even if an operator adds them to the

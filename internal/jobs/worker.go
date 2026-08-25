@@ -222,6 +222,11 @@ func (w *Worker) finish(ctx context.Context, job *Job, status string, result *pr
 		cancel()
 		if err != nil {
 			w.log.Warn("cannot summarise job", "job_id", job.ID, "error", err)
+			// Saying so beats silence. Without this the summary just does not
+			// appear, and the user cannot tell whether the job produced
+			// nothing or the analysis failed.
+			job.Summary = "(I could not analyse this result — the AI gateway was unavailable. " +
+				"The raw outcome above is still accurate.)"
 		} else {
 			job.Summary = summary
 		}

@@ -118,12 +118,19 @@ func (u *turnUI) AskApproval(ctx context.Context, a *security.Approval) error {
 }
 
 // ApprovalSettled retires the prompt so a stale set of buttons cannot be
-// pressed later.
+// pressed later. Only inline approvals reach here; a background job's prompt is
+// retired by the bot's settled hook, because its turn has already ended.
 func (u *turnUI) ApprovalSettled(ctx context.Context, a *security.Approval, d security.Decision) {
-	u.bot.promptMu.Lock()
-	ref, ok := u.bot.prompts[a.ID]
-	delete(u.bot.prompts, a.ID)
-	u.bot.promptMu.Unlock()
+	u.bot.retireApprovalPrompt(ctx, a, d)
+}
+
+// retireApprovalPrompt replaces a prompt with its outcome and removes the
+// buttons.
+func (b *Bot) retireApprovalPrompt(ctx context.Context, a *security.Approval, d security.Decision) {
+	b.promptMu.Lock()
+	ref, ok := b.prompts[a.ID]
+	delete(b.prompts, a.ID)
+	b.promptMu.Unlock()
 	if !ok {
 		return
 	}
@@ -135,18 +142,18 @@ func (u *turnUI) ApprovalSettled(ctx context.Context, a *security.Approval, d se
 	case security.StatusRejected:
 		header = "❌ " + bold("Rejected")
 	case security.StatusExpired:
-		header = "⏳ " + bold("Expired") + " — no answer within " + humanDuration(int(u.bot.approval.TTL().Seconds()))
+		header = "⏳ " + bold("Expired") + " — no answer within " + humanDuration(int(b.approval.TTL().Seconds()))
 	case security.StatusCancelled:
 		header = "🚫 " + bold("Cancelled")
 	default:
 		header = bold("Closed")
 	}
 	body := header + "\n\n" + approvalSummary(a)
-	if err := u.bot.api.EditMessageText(ctx, ref.ChatID, ref.MessageID, body,
+	if err := b.api.EditMessageText(ctx, ref.ChatID, ref.MessageID, body,
 		&SendOptions{ParseMode: "HTML"}); err != nil {
 		// Even if the edit fails, the buttons must go: an approval ID is
 		// single-use, but a lingering button invites a confusing second press.
-		_ = u.bot.api.EditMessageReplyMarkup(ctx, ref.ChatID, ref.MessageID, nil)
+		_ = b.api.EditMessageReplyMarkup(ctx, ref.ChatID, ref.MessageID, nil)
 	}
 }
 

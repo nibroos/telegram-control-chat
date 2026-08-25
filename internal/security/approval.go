@@ -83,6 +83,11 @@ type ApprovalManager struct {
 	ttl     time.Duration
 	sink    Sink
 	now     func() time.Time
+
+	// settled is called whenever an approval reaches a terminal state. It
+	// exists for approvals nobody is waiting on: a background job's prompt is
+	// answered long after the turn that raised it has ended.
+	settled func(a *Approval, d Decision)
 }
 
 // NewApprovalManager creates a manager whose approvals expire after ttl.
@@ -96,6 +101,36 @@ func NewApprovalManager(ttl time.Duration, sink Sink) *ApprovalManager {
 		sink:    sink,
 		now:     time.Now,
 	}
+}
+
+// OnSettled registers the callback invoked when any approval is decided,
+// expires or is cancelled. It runs on its own goroutine.
+func (m *ApprovalManager) OnSettled(fn func(a *Approval, d Decision)) {
+	m.mu.Lock()
+	m.settled = fn
+	m.mu.Unlock()
+}
+
+// Sweep expires approvals whose deadline has passed.
+//
+// Wait starts a timer for approvals a turn is blocked on, but an approval that
+// gates a background job has no waiter, so its expiry has to be driven from
+// outside. Call this periodically.
+func (m *ApprovalManager) Sweep(ctx context.Context) int {
+	now := m.now()
+	m.mu.Lock()
+	var overdue []string
+	for id, a := range m.pending {
+		if now.After(a.ExpiresAt) {
+			overdue = append(overdue, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, id := range overdue {
+		m.settle(ctx, id, StatusExpired, 0)
+	}
+	return len(overdue)
 }
 
 // TTL returns the configured approval lifetime.
@@ -252,10 +287,17 @@ func (m *ApprovalManager) settle(ctx context.Context, id, status string, userID 
 	d := Decision{Status: status, DecidedBy: userID}
 	a.once.Do(func() {
 		a.Status = status
+		// Buffered by one, so this never blocks even when nothing is waiting.
 		a.decided <- d
 		close(a.decided)
 		if m.sink != nil {
 			_ = m.sink.UpdateApprovalStatus(ctx, id, status)
+		}
+		m.mu.Lock()
+		hook := m.settled
+		m.mu.Unlock()
+		if hook != nil {
+			go hook(a, d)
 		}
 	})
 	return d

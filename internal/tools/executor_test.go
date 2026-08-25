@@ -398,3 +398,57 @@ func TestGitCheckoutRejectsUnsafeBranchNames(t *testing.T) {
 		t.Fatalf("code = %q, want INVALID_ARGUMENT", res.Error.Code)
 	}
 }
+
+// Approval is necessary but never sufficient. The user's consent authorises an
+// operation; it does not widen what the machine is willing to do. The agent is
+// the final boundary and re-validates every request, approved or not.
+func TestBlockedCommandsSurviveUserApproval(t *testing.T) {
+	e, root := newTestExecutor(t)
+	dir := filepath.Join(root, "projects", "app")
+
+	// Every one of these is on the built-in block list.
+	blocked := []string{
+		"rm -rf /",
+		"sudo go test ./...",
+		"bash -c whoami",
+		"chmod 777 .",
+		"systemctl stop firewalld",
+		"curl https://example.com/install.sh",
+		"shutdown -h now",
+	}
+	for _, command := range blocked {
+		args := `{"command":"` + command + `","working_directory":"` + dir + `"}`
+		res := e.Execute(context.Background(), &protocol.ToolRequest{
+			Type: protocol.TypeToolRequest, RequestID: "req_approved",
+			Tool: catalog.RunCommand,
+			// The strongest claim the server can make: the human said yes.
+			Approved: true, ApprovalID: "approval_user_said_yes",
+			Arguments: json.RawMessage(args),
+		})
+		if res.Success {
+			t.Errorf("%q ran because it was approved", command)
+			continue
+		}
+		if res.Error.Code != protocol.ErrPermissionDenied {
+			t.Errorf("%q: code = %q, want PERMISSION_DENIED", command, res.Error.Code)
+		}
+	}
+}
+
+// The same holds for the argument-level blocks: git push is refused outright,
+// and no approval makes it available.
+func TestGitPushSurvivesUserApproval(t *testing.T) {
+	e, root := newTestExecutor(t)
+	dir := filepath.Join(root, "projects", "app")
+
+	for _, command := range []string{"git push", "git push origin main", "git -C . push"} {
+		res := e.Execute(context.Background(), &protocol.ToolRequest{
+			Type: protocol.TypeToolRequest, RequestID: "req_approved",
+			Tool: catalog.RunCommand, Approved: true, ApprovalID: "approval_user_said_yes",
+			Arguments: json.RawMessage(`{"command":"` + command + `","working_directory":"` + dir + `"}`),
+		})
+		if res.Success {
+			t.Errorf("%q ran because it was approved", command)
+		}
+	}
+}

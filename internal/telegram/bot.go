@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,11 @@ type Bot struct {
 	// a pairing request.
 	chatMu sync.Mutex
 	chats  map[int64]int64
+
+	// inboxes serialise each user's turns without discarding what they typed.
+	inboxMu sync.Mutex
+	inboxes map[int64]chan turnRequest
+	rootCtx context.Context
 }
 
 type promptRef struct {
@@ -98,6 +104,7 @@ func New(opts Options) *Bot {
 		log:      opts.Logger,
 		prompts:  map[string]promptRef{},
 		chats:    map[int64]int64{},
+		inboxes:  map[int64]chan turnRequest{},
 	}
 }
 
@@ -107,6 +114,8 @@ func (b *Bot) SetWorker(w interface{ Cancel(string) error }) { b.worker = w }
 
 // Run starts long polling and blocks until ctx is cancelled.
 func (b *Bot) Run(ctx context.Context) error {
+	b.setRootContext(ctx)
+
 	me, err := b.api.GetMe(ctx)
 	if err != nil {
 		return err
@@ -158,7 +167,11 @@ func (b *Bot) Run(ctx context.Context) error {
 func (b *Bot) handleUpdate(ctx context.Context, update Update) {
 	defer func() {
 		if r := recover(); r != nil {
-			b.log.Error("panic while handling update", "update_id", update.UpdateID, "panic", r)
+			// Without the stack this is nearly undiagnosable after the fact:
+			// the panic value alone says "nil pointer" and nothing about where.
+			b.log.Error("panic while handling update",
+				"update_id", update.UpdateID, "panic", r,
+				"stack", string(debug.Stack()))
 			// A panic is the one failure the user never sees an explanation
 			// for, so it must always reach APM.
 			b.tracer.CaptureError(ctx, fmt.Errorf("panic handling update: %v", r), map[string]string{
@@ -223,7 +236,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) {
 		b.handleCommand(ctx, msg, text)
 		return
 	}
-	b.handleConversation(ctx, msg, text)
+	b.submitTurn(ctx, turnRequest{
+		chatID: chatID, userID: msg.From.ID, text: text, queuedAt: time.Now(),
+	})
 }
 
 // reply sends a plain-text message, logging rather than propagating failures:

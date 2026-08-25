@@ -10,6 +10,7 @@ import (
 
 	"telegram-pc-ai/internal/audit"
 	"telegram-pc-ai/internal/jobs"
+	"telegram-pc-ai/internal/security"
 )
 
 // The Telegram side of background jobs: the /jobs listing, cancellation, and
@@ -176,4 +177,65 @@ func (b *Bot) cancelJob(ctx context.Context, chatID, userID int64, arg string) b
 		b.replyHTML(ctx, chatID, fmt.Sprintf("🚫 %s cancelled.", bold(fmt.Sprintf("Job %d", number))))
 	}
 	return true
+}
+
+// OnApprovalSettled handles the answer to a background job's prompt.
+//
+// Nothing is waiting on it: the turn that proposed the job ended as soon as the
+// prompt was sent, which is what keeps the conversation usable while a job
+// waits for a tap. So the queueing happens here instead.
+func (b *Bot) OnApprovalSettled(a *security.Approval, d security.Decision) {
+	// Inline approvals are still awaited by their turn, which retires its own
+	// prompt. Only job approvals are finished off here.
+	if a.JobNumber == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	b.retireApprovalPrompt(ctx, a, d)
+
+	if b.jobs == nil {
+		return
+	}
+	job, err := b.jobs.Get(ctx, a.UserID, a.JobNumber)
+	if err != nil {
+		b.log.Warn("cannot find the job for a settled approval",
+			"approval_id", a.ID, "job_number", a.JobNumber, "error", err)
+		return
+	}
+	// A job cancelled through /cancel while its prompt was open is already
+	// finished; a late tap must not resurrect it.
+	if jobs.Terminal(job.Status) {
+		return
+	}
+
+	if !d.Approved() {
+		status, reason := jobs.StatusRejected, "the user declined to start this job"
+		switch d.Status {
+		case security.StatusExpired:
+			status, reason = jobs.StatusExpired, "the approval expired unanswered"
+		case security.StatusCancelled:
+			status, reason = jobs.StatusCancelled, "cancelled before starting"
+		}
+		if err := b.jobs.Settle(ctx, job, status, reason); err != nil {
+			b.log.Warn("cannot settle a declined job", "job_id", job.ID, "error", err)
+		}
+		b.JobEvent(ctx, job, "job_"+status)
+		if d.Status == security.StatusExpired {
+			b.replyHTML(ctx, job.ChatID, fmt.Sprintf("⏳ %s expired unanswered and did not run.",
+				bold(fmt.Sprintf("Job %d", job.Number))))
+		}
+		return
+	}
+
+	if err := b.jobs.Enqueue(ctx, job, a.ID); err != nil {
+		b.log.Error("cannot queue an approved job", "job_id", job.ID, "error", err)
+		b.replyHTML(ctx, job.ChatID, fmt.Sprintf("❌ %s could not be queued.\n\n%s",
+			bold(fmt.Sprintf("Job %d", job.Number)), escapeHTML(err.Error())))
+		return
+	}
+	b.JobEvent(ctx, job, "job_queued")
+	b.replyHTML(ctx, job.ChatID, fmt.Sprintf("📋 %s queued — %s",
+		bold(fmt.Sprintf("Job %d", job.Number)), escapeHTML(job.Description)))
 }

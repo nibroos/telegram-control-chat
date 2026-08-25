@@ -258,3 +258,41 @@ func TestSanitizeKeyStripsCharactersElasticRejects(t *testing.T) {
 		t.Fatalf("sanitizeKey left invalid characters: %q", got)
 	}
 }
+
+// CaptureError is called from places that have no transaction in scope, such
+// as a failed Telegram turn. The APM agent dereferences the transaction it is
+// handed, so passing a nil one panics — which previously swallowed the very
+// error message the user was waiting for.
+func TestCaptureErrorWithoutATransaction(t *testing.T) {
+	in := newIntake(t)
+	tracer := newTestTracer(t, in, nil)
+
+	// A bare context: no transaction, no span.
+	tracer.CaptureError(context.Background(), errors.New("gateway returned 502"),
+		map[string]string{"stage": "conversation_turn"})
+	tracer.Flush(context.Background())
+
+	payload := in.raw()
+	if !strings.Contains(payload, "gateway returned 502") {
+		t.Fatalf("the error was not reported: %s", payload)
+	}
+	if in.kinds()["error"] == 0 {
+		t.Fatalf("no error event was sent: %s", payload)
+	}
+}
+
+func TestCaptureErrorInsideASpanStillAttaches(t *testing.T) {
+	in := newIntake(t)
+	tracer := newTestTracer(t, in, nil)
+
+	tx, ctx := tracer.StartTransaction(context.Background(), "turn", "request")
+	span, spanCtx := tracer.StartSpan(ctx, "tool.run_command", "app.tool")
+	tracer.CaptureError(spanCtx, errors.New("boom"), nil)
+	span.End()
+	tx.End(OutcomeFailure)
+	tracer.Flush(context.Background())
+
+	if in.kinds()["error"] == 0 {
+		t.Fatalf("no error event was sent: %s", in.raw())
+	}
+}
