@@ -1,0 +1,99 @@
+# Bot Backend configuration.
+#
+# Secrets never live here: they come from the environment (see .env.example).
+# This file is safe to commit.
+
+server:
+  host: 0.0.0.0
+  port: 8090
+  # Shown to you when pairing a new PC. Point it at whatever the agent dials.
+  public_url: https://ai.nibros.space
+  # Leave empty when a reverse proxy terminates TLS in front of this process.
+  tls_cert: ""
+  tls_key: ""
+
+telegram:
+  enabled: true
+  poll_timeout: 30s
+  # Longer replies are split; much longer ones are sent as a file instead.
+  max_message_chars: 3500
+
+ai:
+  base_url: https://ai.nibros.space/v1
+  model: your-model
+  temperature: 0.2
+  request_timeout: 120s
+  # Hard stop on the reason/act loop. Nothing the model does can exceed it.
+  max_iterations: 20
+  max_history_messages: 40
+  max_tool_result_chars: 24000
+  # Feed screenshots back to the model for analysis.
+  vision_enabled: true
+
+agent:
+  heartbeat_interval: 15s
+  timeout: 30s
+  max_concurrent_requests: 4
+  max_frame_bytes: 16777216
+
+security:
+  # How long an approval prompt stays answerable.
+  approval_timeout: 5m
+  # DANGEROUS operations are hidden from the model entirely unless this is on.
+  # Turning it on does not skip the prompt; it only makes them available.
+  allow_dangerous: false
+  rate_limit_per_minute: 30
+  pairing_code_ttl: 10m
+  pairing_max_attempts: 5
+
+  # Remove tools completely. They are never offered to the model and a forged
+  # call is refused.
+  disabled_tools: []
+  #  - run_command
+  #  - take_screenshot
+
+  # Re-tier individual tools. Argument-derived risk can still escalate above
+  # what you set here, but never below it.
+  permission_overrides: {}
+  #  read_file: APPROVAL
+  #  git_pull: SAFE
+
+database:
+  url: file:data/bot.db
+
+logging:
+  level: info
+  # One JSON object per operation, with secrets stripped.
+  audit_file: data/audit.jsonl
+
+apm:
+  # Reports traces and errors to an Elastic APM Server. Off by default.
+  # Error messages and label values are redacted with the same rules as the
+  # audit log before they leave the process.
+  enabled: false
+  server_url: http://127.0.0.1:8200
+  service_name: telegram-pc-bot
+  environment: production
+  # 1.0 traces every turn. Errors are always reported regardless of sampling.
+  sample_rate: 1.0
+
+jobs:
+  # Long tool calls run detached, so a five-minute test run does not hold the
+  # conversation open. Approval happens once, at submission.
+  enabled: false
+  queue: telegram_pc_jobs_queue
+  dead_letter_queue: telegram_pc_jobs_dlq
+  # in_memory replaces RabbitMQ with an in-process queue. Development only:
+  # anything queued is lost on restart.
+  in_memory: false
+  # Tools to detach. Defaults to run_command and git_pull.
+  background_tools:
+    - run_command
+    - git_pull
+  max_concurrent: 2
+  # Jobs one user may have waiting or running before submissions are refused.
+  max_outstanding: 5
+  prefetch: 1
+  progress_every: 20s
+  # Ask the model to explain a finished job's output.
+  analyse_results: true

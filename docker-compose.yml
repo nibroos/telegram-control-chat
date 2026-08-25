@@ -1,0 +1,35 @@
+# The Bot Backend only. The PC Agent runs directly on the machine being
+# controlled: putting it in a container would sandbox it away from the very
+# processes, screen and files it exists to inspect.
+
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Elastic APM. The server runs on the Docker host (no auth token), so the
+      # bridge gateway address reaches it. Override these in .env if ELK moves.
+      ELASTIC_APM_SERVER_URL: ${ELASTIC_APM_SERVER_URL:-http://172.17.0.1:8200}
+      ELASTIC_APM_SERVICE_NAME: ${ELASTIC_APM_SERVICE_NAME:-telegram-control-chat}
+      ELASTIC_APM_ENVIRONMENT: ${ELASTIC_APM_ENVIRONMENT:-production}
+    ports:
+      # Publish behind a reverse proxy that terminates TLS and forwards
+      # /agent/* to this port.
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./configs/config.yaml:/app/configs/config.yaml:ro
+      - bot-data:/app/data
+    healthcheck:
+      # The probe defaults to port 8090. If you change server.port in
+      # config.yaml, set HEALTHCHECK_URL to match or this will report unhealthy
+      # while the bot is fine.
+      test: ["CMD", "/app/bot-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  bot-data:

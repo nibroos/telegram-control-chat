@@ -1,0 +1,91 @@
+# PC Agent configuration.
+#
+# This file is the boundary of what the assistant can reach on this machine.
+# The agent refuses to start without an explicit allowed_paths list.
+
+server:
+  # The bot backend's WebSocket endpoint. Must be wss:// unless it is loopback.
+  url: wss://ai.nibros.space/agent/ws
+  # Derived from the URL when empty (https://host/agent).
+  pair_url: ""
+  insecure_skip_verify: false
+  reconnect_min: 1s
+  reconnect_max: 60s
+
+identity:
+  # How this PC appears in Telegram. Defaults to the hostname.
+  name: DEV-PC
+  # Where the credentials issued at pairing time are stored, mode 0600.
+  credentials_file: ~/.config/telegram-pc-agent/credentials.json
+
+filesystem:
+  # Nothing outside these directories is readable or writable. There is no
+  # default: an unset list is a startup error, not "everything".
+  allowed_paths:
+    - /home/nibros/projects
+    - /home/nibros/documents
+
+  # Denied wins over allowed, for directories that sit inside an allowed root.
+  denied_paths:
+    - /home/nibros/.ssh
+    - /home/nibros/.gnupg
+    - /home/nibros/.aws
+    - /etc/shadow
+
+  # Names matched against every component of a resolved path, in addition to a
+  # built-in list covering .ssh, .env, private keys, credential stores and
+  # browser data. Setting this replaces the built-in list; use
+  # extra_deny_patterns to add to it instead.
+  deny_patterns: []
+  extra_deny_patterns:
+    - "*.backup"
+
+terminal:
+  # run_command may start only these programs, by bare name. An empty list
+  # disables the terminal tool entirely, which is a reasonable place to start.
+  allowed_commands:
+    - go
+    - npm
+    - pnpm
+    - yarn
+    - bun
+    - git
+    - docker
+    - docker-compose
+    - make
+    - pytest
+    - cargo
+
+  # Refused even if something above contradicts it. Added to a built-in list
+  # covering rm, shells, sudo, systemctl, curl, chmod, iptables and friends.
+  blocked_commands:
+    - shutdown
+    - reboot
+    - mkfs
+    - dd
+
+  default_timeout: 120s
+  max_timeout: 300s
+
+  # Prepended to the PATH used for run_command. Under systemd the agent gets a
+  # bare PATH, so a version manager's shims (mise, asdf, nvm) must be named
+  # here or every toolchain command reports "not found".
+  extra_path: []
+  #  - /home/you/.local/share/mise/shims
+  #  - /home/you/.local/bin
+
+screenshot:
+  enabled: true
+  # Auto-detected from grim, gnome-screenshot, spectacle, scrot, maim, import
+  # or screencapture. Override if none of those fit; %OUT% is the target file.
+  command: []
+  #  - grim
+  #  - "%OUT%"
+
+limits:
+  max_file_bytes: 1048576
+  max_output_bytes: 524288
+  max_dir_entries: 500
+
+logging:
+  level: info
