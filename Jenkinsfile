@@ -18,8 +18,32 @@
 
 @Library('nb-pipeline') _
 
-def cfg = null
-def results = []
+// Declared without `def` on purpose: that makes them binding properties, which
+// the config() helper below can assign to. A `def` here would scope them to the
+// run method and the helper's assignment would silently go nowhere.
+cfg = null
+results = []
+
+/**
+ * The config, loading it if this build has not seen it yet.
+ *
+ * "Restart from Stage" replays a pipeline from an arbitrary stage and skips
+ * every earlier one, Initialize included — so `cfg` is null in exactly the
+ * stages that need it. Reading it through here means any stage can be the
+ * restart point.
+ *
+ * Learned from PR-1 build #2: a restart at "AI review" skipped Initialize, and
+ * the next stage died with
+ *   java.lang.NullPointerException: Cannot get property 'commands' on null object
+ * which turned an advisory AI-review failure into a red build and a red PR.
+ */
+def config() {
+  if (cfg == null) {
+    echo 'Loading .ci/config.yml (this stage did not run Initialize)'
+    cfg = ciConfig()
+  }
+  return cfg
+}
 
 pipeline {
   agent { label 'docker' }
@@ -59,7 +83,7 @@ pipeline {
     stage('Initialize') {
       steps {
         script {
-          cfg = ciConfig()
+          config()
 
           currentBuild.displayName = "#${BUILD_NUMBER} ${env.GIT_COMMIT?.take(7)}"
           currentBuild.description = env.CHANGE_ID
@@ -84,9 +108,9 @@ pipeline {
           // Only validate PRs aimed at the trunk. A PR between two feature
           // branches is not what this gate is for, and reporting a status on it
           // would imply a guarantee that was never checked.
-          if (env.CHANGE_ID && env.CHANGE_TARGET != cfg.deployment.branch) {
+          if (env.CHANGE_ID && env.CHANGE_TARGET != config().deployment.branch) {
             currentBuild.result = 'NOT_BUILT'
-            error("PR targets '${env.CHANGE_TARGET}', not '${cfg.deployment.branch}' — not validated by this pipeline")
+            error("PR targets '${env.CHANGE_TARGET}', not '${config().deployment.branch}' — not validated by this pipeline")
           }
 
           sh 'go version && go env GOPATH GOCACHE'
@@ -97,7 +121,7 @@ pipeline {
     stage('Install dependencies') {
       steps {
         script {
-          def r = ciStage(name: 'Install', command: cfg.commands.install, timeout: 10)
+          def r = ciStage(name: 'Install', command: config().commands.install, timeout: 10)
           if (r.status == 'FAIL') {
             error 'Module download failed — nothing downstream can be trusted'
           }
@@ -110,10 +134,10 @@ pipeline {
     stage('Static checks') {
       parallel {
         stage('Lint') {
-          steps { script { results << ciStage(name: 'Lint', command: cfg.commands.lint, timeout: 10) } }
+          steps { script { results << ciStage(name: 'Lint', command: config().commands.lint, timeout: 10) } }
         }
         stage('Build & vet') {
-          steps { script { results << ciStage(name: 'Type check', command: cfg.commands.typecheck, timeout: 15) } }
+          steps { script { results << ciStage(name: 'Type check', command: config().commands.typecheck, timeout: 15) } }
         }
       }
     }
@@ -122,15 +146,15 @@ pipeline {
       steps {
         script {
           results << ciStage(name: 'Tests',
-                             command: cfg.commands.coverage ?: cfg.commands.test,
+                             command: config().commands.coverage ?: config().commands.test,
                              junit: 'reports/junit/*.xml',
                              timeout: 20)
           // New-code coverage: judged against the branch this change targets, so
           // a PR is measured on the lines it actually touched. The Cobertura
           // file comes from gocover-cobertura in .ci/test.sh.
           results << coverageReport(cobertura: 'coverage/cobertura-coverage.xml',
-                                    baseBranch: env.CHANGE_TARGET ?: cfg.deployment.branch,
-                                    minimum: cfg.coverage.minimum)
+                                    baseBranch: env.CHANGE_TARGET ?: config().deployment.branch,
+                                    minimum: config().coverage.minimum)
         }
       }
     }
@@ -139,7 +163,7 @@ pipeline {
     stage('Analysis') {
       parallel {
         stage('Semgrep') {
-          when { expression { cfg.quality?.semgrep } }
+          when { expression { config().quality?.semgrep } }
           // p/golang rather than p/default: this repository is entirely Go, and
           // the language ruleset carries the checks that matter here — command
           // injection, path traversal, unsafe exec — which is most of what this
@@ -147,14 +171,14 @@ pipeline {
           steps { script { results << semgrepScan(config: 'p/golang') } }
         }
         stage('Dependencies') {
-          when { expression { cfg.quality?.dependency_scan } }
-          steps { script { results << depScan(runtime: cfg.runtime.type) } }
+          when { expression { config().quality?.dependency_scan } }
+          steps { script { results << depScan(runtime: config().runtime.type) } }
         }
         stage('SonarQube') {
           when {
             allOf {
-              expression { cfg.quality?.sonarqube }
-              expression { env.CHANGE_ID || env.BRANCH_NAME == cfg.deployment.branch }
+              expression { config().quality?.sonarqube }
+              expression { env.CHANGE_ID || env.BRANCH_NAME == config().deployment.branch }
             }
           }
           steps { script { results << sonarScan(projectKey: env.APP_NAME) } }
@@ -175,7 +199,7 @@ pipeline {
     stage('Build binaries') {
       steps {
         script {
-          results << ciStage(name: 'Build', command: cfg.commands.build, timeout: 10)
+          results << ciStage(name: 'Build', command: config().commands.build, timeout: 10)
           sh 'ls -la bin/ || true'
         }
       }
@@ -183,7 +207,7 @@ pipeline {
 
     // One place decides pass/fail, from every collected result.
     stage('Quality gate') {
-      steps { script { ciReport(config: cfg, results: results) } }
+      steps { script { ciReport(config: config(), results: results) } }
     }
   }
 
