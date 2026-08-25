@@ -1,0 +1,82 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI contract for telegram-control-chat.
+#
+# Jenkins reads this instead of hard-coding commands, so the pipeline is shared
+# across repositories and this file is the only thing that changes per project.
+# See jenkins-nb/shared-library/vars/ciConfig.groovy for the schema.
+# ─────────────────────────────────────────────────────────────────────────────
+
+runtime:
+  type: go
+  version: "1.25"
+  manager: go
+
+commands:
+  # go mod download is deterministic by construction: go.sum pins every module
+  # by hash, and the build fails if a hash does not match.
+  install:   "go mod download"
+  # gofmt + go vet. Both are currently clean on this repo, which is why their
+  # gates are on below — a gate that has never passed gets switched off, not fixed.
+  lint:      "./.ci/lint.sh"
+  # In Go the compiler is the type checker. Building every package, tests
+  # included, catches what a separate typecheck step would.
+  typecheck: "go build ./... && go vet ./..."
+  test:      "go test ./..."
+  # Produces JUnit XML for the Jenkins test report and a Cobertura file for the
+  # new-code coverage gate. See .ci/test.sh.
+  coverage:  "./.ci/test.sh"
+  build:     "make build"
+
+quality:
+  sonarqube: true
+  qodana:    false   # requires a paid Qodana Cloud token; SonarQube replaces it
+  semgrep:   true
+  ai_review: true
+  dependency_scan: true
+
+coverage:
+  # 80% of NEW CODE — the lines a change adds or edits — not of the whole
+  # project, for the same reason as s-erp-ui: judging a PR on what it touched is
+  # both demanding and reachable.
+  minimum: 80
+  # Reported, not blocking. Measured 2026-08-26: 54.5% overall, and because
+  # nothing is committed yet the first PR presents the entire repository as new
+  # code. An 80% gate would fail that PR outright.
+  #
+  # The security-critical packages are already well covered (security 83%,
+  # config 85%, ai 77%), and the low numbers are concentrated in the Telegram
+  # transport layer (8.7%), which is mostly Bot API I/O. Turn this on once the
+  # first PRs are landing normal-sized diffs.
+  enforce: false
+
+gates:
+  # Both clean today, so both block. This is the ratchet: they can only stay
+  # clean if something fails when they stop being clean.
+  lint:            true
+  typecheck:       true
+  test:            true
+  coverage:        false   # see coverage.enforce above
+  qodana_critical: false   # qodana is off
+  semgrep_high:    true
+  dependency_high: false   # report first; enable once the backlog is triaged
+  ai_critical:     false   # advisory — never make the AI the only gate
+
+deployment:
+  # OFF, deliberately, and not merely unconfigured.
+  #
+  # This app does not deploy as a container. The bot and the PC agent run as
+  # systemd --user units on the machine they control (see README, "Running it as
+  # a service"), and the agent has to run there — containerising it would cut it
+  # off from the processes, screen and files it exists to inspect.
+  #
+  # So the pipeline validates and stops. Turning deployment on would need a
+  # decision about what "deploy" even means here, not just a flag flip.
+  enabled: false
+  # Read even when disabled: the pipeline uses it to decide which branch counts
+  # as the trunk for revalidation and as the SonarQube new-code reference.
+  #
+  # NOTE: this repository's default branch is `main`. s-erp-ui uses `master`,
+  # and getting this wrong is not cosmetic — the pipeline refuses any PR whose
+  # target does not match, so a `main` repo declaring `master` would reject
+  # every pull request with "PR targets 'main', not 'master'".
+  branch: main

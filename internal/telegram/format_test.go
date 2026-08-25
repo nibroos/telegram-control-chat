@@ -1,9 +1,14 @@
 package telegram
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"telegram-pc-ai/internal/ai"
 )
 
 // Tool arguments are model output and are interpolated into HTML-formatted
@@ -153,5 +158,28 @@ func TestHumanDurationReadsNaturally(t *testing.T) {
 		if got := humanDuration(seconds); got != want {
 			t.Errorf("humanDuration(%d) = %q, want %q", seconds, got, want)
 		}
+	}
+}
+
+// The progress message is the last thing a user looks at, so it must not
+// report success for a turn that failed.
+func TestTurnStatusTextReflectsTheOutcome(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"success", nil, "✅ Done"},
+		{"cancelled", context.Canceled, "🚫 Stopped"},
+		{"no agent", ai.ErrNoAgent, "🔴 No PC available"},
+		{"gateway failure", errors.New("AI gateway returned HTTP 502"), "❌ Failed"},
+		{"wrapped cancellation", fmt.Errorf("turn aborted: %w", context.Canceled), "🚫 Stopped"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := turnStatusText(tc.err); got != tc.want {
+				t.Fatalf("turnStatusText(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }

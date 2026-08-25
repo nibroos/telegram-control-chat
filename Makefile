@@ -1,7 +1,7 @@
 BIN := bin
 GOFLAGS ?=
 
-.PHONY: all build bot agent test race vet fmt check run-bot run-agent clean
+.PHONY: all build bot agent test race vet fmt check run-bot run-agent clean ci lint coverage
 
 all: check build
 
@@ -41,3 +41,15 @@ check-agent: agent
 
 clean:
 	rm -rf $(BIN)
+
+# Reproduce what Jenkins runs, locally.
+.PHONY: ci lint coverage
+ci: lint
+	./.ci/test.sh
+	go build ./...
+
+lint:
+	./.ci/lint.sh
+
+coverage:
+	./.ci/test.sh

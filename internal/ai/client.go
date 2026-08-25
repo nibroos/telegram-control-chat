@@ -186,6 +186,41 @@ func NewClient(opts ClientOptions) *Client {
 // Model returns the configured model name.
 func (c *Client) Model() string { return c.model }
 
+// GatewayError is a failure that came from the AI gateway rather than from
+// anything on the user's PC.
+//
+// It is a typed error so the Telegram layer can explain it in plain language
+// without matching on message text — and, importantly, can say that nothing
+// ran on the machine.
+type GatewayError struct {
+	// StatusCode is the HTTP status, or 0 when the gateway was unreachable.
+	StatusCode int
+	// Attempts is how many times the request was tried before giving up.
+	Attempts int
+	// Model is the model name that was requested.
+	Model string
+	// Body is a trimmed excerpt of the gateway's response.
+	Body string
+	// Cause is the transport error, when there was no HTTP response at all.
+	Cause error
+}
+
+func (e *GatewayError) Error() string {
+	switch {
+	case e.StatusCode == 0 && e.Cause != nil:
+		return fmt.Sprintf("cannot reach the AI gateway: %v", e.Cause)
+	case e.Body != "":
+		return fmt.Sprintf("AI gateway returned HTTP %d: %s", e.StatusCode, e.Body)
+	default:
+		return fmt.Sprintf("AI gateway returned HTTP %d", e.StatusCode)
+	}
+}
+
+func (e *GatewayError) Unwrap() error { return e.Cause }
+
+// Unreachable reports whether the gateway could not be contacted at all.
+func (e *GatewayError) Unreachable() bool { return e.StatusCode == 0 }
+
 // Completion is one model turn.
 type Completion struct {
 	Message      Message
@@ -214,7 +249,9 @@ func (c *Client) Complete(ctx context.Context, messages []Message, toolDefs []To
 	}
 
 	var lastErr error
+	attempted := 0
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attempted = attempt
 		if attempt > 1 {
 			delay := time.Duration(attempt-1) * 2 * time.Second
 			c.log.Debug("retrying AI request", "attempt", attempt, "delay", delay)
@@ -232,6 +269,13 @@ func (c *Client) Complete(ctx context.Context, messages []Message, toolDefs []To
 		if !retryable {
 			return nil, err
 		}
+	}
+	// Preserve the typed error through the retry wrapper, so the caller can
+	// still tell a 502 from a 403 after three attempts.
+	var gwErr *GatewayError
+	if errors.As(lastErr, &gwErr) {
+		gwErr.Attempts = attempted
+		return nil, gwErr
 	}
 	return nil, fmt.Errorf("the AI gateway did not respond successfully after %d attempts: %w", maxAttempts, lastErr)
 }
@@ -253,7 +297,7 @@ func (c *Client) attempt(ctx context.Context, body []byte) (*Completion, bool, e
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// Network-level failures are worth another try.
-		return nil, true, fmt.Errorf("cannot reach the AI gateway: %w", err)
+		return nil, true, &GatewayError{Model: c.model, Cause: err}
 	}
 	defer resp.Body.Close()
 
@@ -262,12 +306,16 @@ func (c *Client) attempt(ctx context.Context, body []byte) (*Completion, bool, e
 		return nil, true, fmt.Errorf("cannot read the AI gateway response: %w", err)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return nil, true, fmt.Errorf("AI gateway returned HTTP %d: %s", resp.StatusCode, snippet(raw))
+		return nil, true, &GatewayError{
+			StatusCode: resp.StatusCode, Model: c.model, Body: snippet(raw),
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		// 4xx other than rate limiting means the request itself is wrong;
 		// repeating it would only waste time.
-		return nil, false, fmt.Errorf("AI gateway returned HTTP %d: %s", resp.StatusCode, snippet(raw))
+		return nil, false, &GatewayError{
+			StatusCode: resp.StatusCode, Model: c.model, Body: snippet(raw),
+		}
 	}
 
 	parsed, err := decodeCompletion(raw)

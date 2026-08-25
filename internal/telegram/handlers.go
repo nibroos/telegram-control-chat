@@ -391,16 +391,25 @@ func (b *Bot) cmdDecide(ctx context.Context, chatID, userID int64, approve bool)
 }
 
 func (b *Bot) cmdCancel(ctx context.Context, chatID, userID int64) {
+	queued := b.drainInbox(ctx, userID, chatID)
 	cancelled := b.approval.CancelAllForUser(ctx, userID)
 	stopped := b.sessions.Cancel(userID)
-	switch {
-	case stopped:
-		b.reply(ctx, chatID, "Stopping.")
-	case cancelled > 0:
-		b.reply(ctx, chatID, "Cancelled the pending request.")
-	default:
-		b.reply(ctx, chatID, "Nothing to cancel.")
+
+	var parts []string
+	if stopped {
+		parts = append(parts, "stopped what I was doing")
 	}
+	if queued > 0 {
+		parts = append(parts, fmt.Sprintf("dropped %d queued message%s", queued, plural(queued)))
+	}
+	if cancelled > 0 {
+		parts = append(parts, fmt.Sprintf("cancelled %d pending request%s", cancelled, plural(cancelled)))
+	}
+	if len(parts) == 0 {
+		b.reply(ctx, chatID, "Nothing to cancel.")
+		return
+	}
+	b.reply(ctx, chatID, "Done — "+strings.Join(parts, ", ")+".")
 }
 
 func (b *Bot) cmdClear(ctx context.Context, chatID, userID int64) {
@@ -416,9 +425,8 @@ func (b *Bot) cmdClear(ctx context.Context, chatID, userID int64) {
 // ---------------------------------------------------------------------------
 
 // handleConversation runs one agent turn for a plain-language message.
-func (b *Bot) handleConversation(ctx context.Context, msg *Message, text string) {
-	chatID := msg.Chat.ID
-	userID := msg.From.ID
+func (b *Bot) handleConversation(ctx context.Context, req turnRequest) {
+	chatID, userID, text := req.chatID, req.userID, req.text
 
 	record, err := b.selectedAgent(ctx, userID)
 	if err != nil {
@@ -433,6 +441,8 @@ func (b *Bot) handleConversation(ctx context.Context, msg *Message, text string)
 		return
 	}
 
+	// The inbox worker runs one turn per user at a time, so this only fails if
+	// something else has already claimed the slot.
 	sess, turnCtx, ok := b.sessions.Begin(ctx, userID)
 	if !ok {
 		b.reply(ctx, chatID, "I am still working on your previous message. Send /cancel to stop it.")
@@ -467,8 +477,12 @@ func (b *Bot) handleConversation(ctx context.Context, msg *Message, text string)
 	}, ui)
 
 	ui.stop()
+	// The status message must reflect what actually happened. Editing it to
+	// "Done" before inspecting the outcome told the user a failed turn had
+	// succeeded — which is exactly the claim the assistant is forbidden to make.
 	if sess.StatusMessageID != 0 {
-		_ = b.api.EditMessageText(context.WithoutCancel(turnCtx), chatID, sess.StatusMessageID, "✅ Done", nil)
+		_ = b.api.EditMessageText(context.WithoutCancel(turnCtx), chatID,
+			sess.StatusMessageID, turnStatusText(err), nil)
 	}
 
 	switch {
@@ -486,9 +500,23 @@ func (b *Bot) handleConversation(ctx context.Context, msg *Message, text string)
 			UserID: userID, AgentID: record.ID, ConversationID: conv.ID,
 			Event: "turn_failed", Status: "error", ErrorCode: protocol.ErrInternal,
 		})
-		b.replyHTML(ctx, chatID, "I could not complete that.\n\n"+escapeHTML(err.Error()))
+		b.replyHTML(ctx, chatID, explainTurnFailure(err).render())
 	default:
 		b.sendAnswer(ctx, chatID, result.Text)
+	}
+}
+
+// turnStatusText renders the final state of the progress message.
+func turnStatusText(err error) string {
+	switch {
+	case err == nil:
+		return "✅ Done"
+	case errors.Is(err, context.Canceled):
+		return "🚫 Stopped"
+	case errors.Is(err, ai.ErrNoAgent):
+		return "🔴 No PC available"
+	default:
+		return "❌ Failed"
 	}
 }
 

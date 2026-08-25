@@ -237,7 +237,12 @@ func (t *Tracer) CaptureError(ctx context.Context, err error, labels map[string]
 	safe := errors.New(t.redact(err.Error()))
 	e := t.tracer.NewError(safe)
 	e.Handled = true
-	e.SetTransaction(apm.TransactionFromContext(ctx))
+	// SetTransaction dereferences its argument immediately, so a context with
+	// no transaction must not reach it. An error reported outside a traced
+	// span is still worth recording; it just has nothing to attach to.
+	if tx := apm.TransactionFromContext(ctx); tx != nil {
+		e.SetTransaction(tx)
+	}
 	if span := apm.SpanFromContext(ctx); span != nil {
 		e.SetSpan(span)
 	}

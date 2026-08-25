@@ -289,6 +289,13 @@ so the status message shows genuine liveness from the machine rather than only a
 clock on the bot's side. `/cancel` propagates all the way down and aborts the
 running process.
 
+Turns are serialised per user — one linear transcript cannot safely be written
+by two turns at once — but a message that arrives mid-turn is **queued, not
+discarded**. It runs when the current turn ends, and is dropped with a note if
+it waited more than ten minutes, since a request firing long after you typed it
+is worse than never running it. `/cancel` stops the running turn and clears the
+queue.
+
 ---
 
 ## Background jobs
@@ -324,10 +331,12 @@ Bot:  ✅ Job 3 finished after 4 minutes
 
 Four design decisions worth knowing:
 
-**Consent is given once, at submission.** Starting the job and approving it are
-the same decision, so a running job never interrupts you again. That is also
-what keeps concurrent approvals rare rather than routine — and when two prompts
-*are* on screen, each is labelled with its job number.
+**Consent is given once, at submission, and the turn does not wait for it.** The
+turn ends as soon as the prompt is sent, so the bot stays responsive while the
+prompt sits unanswered — waiting for a tap would hold your conversation slot for
+up to five minutes with nothing happening. The tap itself queues the job. That
+also means several prompts can be open at once, each labelled with its job
+number, and you can approve them in any order.
 
 **Each job owns a private conversation thread.** The main chat stays linear, so
 several jobs can run without their transcripts interleaving. The summary you

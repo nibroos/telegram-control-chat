@@ -3,6 +3,7 @@ package security
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -135,5 +136,105 @@ func TestFingerprintBindsToolAndArguments(t *testing.T) {
 	}
 	if base == Fingerprint("delete_file", json.RawMessage(`{"command":"go test","working_directory":"/p"}`)) {
 		t.Fatal("a different tool produced the same fingerprint")
+	}
+}
+
+// A background job's approval has no waiter, so nothing calls Wait and nothing
+// starts its expiry timer. The sweeper is what enforces the deadline.
+func TestSweepExpiresApprovalsWithNoWaiter(t *testing.T) {
+	m := NewApprovalManager(30*time.Millisecond, nil)
+	a := newApproval(m, 1, "run_command", `{"command":"go test"}`)
+	a.JobNumber = 7
+
+	if n := m.Sweep(context.Background()); n != 0 {
+		t.Fatalf("swept %d approvals before the deadline", n)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	if n := m.Sweep(context.Background()); n != 1 {
+		t.Fatalf("swept %d, want 1", n)
+	}
+	if len(m.PendingForUser(1)) != 0 {
+		t.Fatal("the expired approval is still pending")
+	}
+	// And a late tap must not resurrect it.
+	if _, err := m.Decide(context.Background(), a.ID, 1, true); err == nil {
+		t.Fatal("a swept approval was still decidable")
+	}
+}
+
+// The hook is how a decision reaches code that is not blocked in Wait.
+func TestSettledHookFiresForEveryOutcome(t *testing.T) {
+	cases := map[string]func(m *ApprovalManager, a *Approval){
+		StatusApproved: func(m *ApprovalManager, a *Approval) {
+			_, _ = m.Decide(context.Background(), a.ID, 1, true)
+		},
+		StatusRejected: func(m *ApprovalManager, a *Approval) {
+			_, _ = m.Decide(context.Background(), a.ID, 1, false)
+		},
+		StatusCancelled: func(m *ApprovalManager, a *Approval) {
+			_ = m.Cancel(context.Background(), a.ID, 1)
+		},
+		StatusExpired: func(m *ApprovalManager, a *Approval) {
+			time.Sleep(40 * time.Millisecond)
+			m.Sweep(context.Background())
+		},
+	}
+	for want, act := range cases {
+		t.Run(want, func(t *testing.T) {
+			m := NewApprovalManager(30*time.Millisecond, nil)
+			settled := make(chan Decision, 1)
+			m.OnSettled(func(_ *Approval, d Decision) { settled <- d })
+
+			a := newApproval(m, 1, "run_command", `{"command":"go test"}`)
+			a.JobNumber = 3
+			act(m, a)
+
+			select {
+			case d := <-settled:
+				if d.Status != want {
+					t.Fatalf("hook saw %q, want %q", d.Status, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("the hook never fired for %s", want)
+			}
+		})
+	}
+}
+
+// The hook must fire exactly once, or a job could be queued twice.
+func TestSettledHookFiresOnlyOnce(t *testing.T) {
+	m := NewApprovalManager(time.Minute, nil)
+	var mu sync.Mutex
+	count := 0
+	m.OnSettled(func(*Approval, Decision) {
+		mu.Lock()
+		count++
+		mu.Unlock()
+	})
+
+	a := newApproval(m, 1, "run_command", `{"command":"go test"}`)
+	_, _ = m.Decide(context.Background(), a.ID, 1, true)
+	_, _ = m.Decide(context.Background(), a.ID, 1, true)
+	_ = m.Cancel(context.Background(), a.ID, 1)
+	m.Sweep(context.Background())
+	time.Sleep(200 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if count != 1 {
+		t.Fatalf("the hook fired %d times, want 1", count)
+	}
+}
+
+// Decide must still release a waiting turn: inline approvals rely on it.
+func TestDecideStillWakesAWaiterWithTheHookInstalled(t *testing.T) {
+	m := NewApprovalManager(time.Minute, nil)
+	m.OnSettled(func(*Approval, Decision) {})
+	a := newApproval(m, 1, "write_file", `{"path":"/p/x"}`)
+
+	go func() { _, _ = m.Decide(context.Background(), a.ID, 1, true) }()
+	if d := m.Wait(context.Background(), a); !d.Approved() {
+		t.Fatalf("waiter saw %q", d.Status)
 	}
 }

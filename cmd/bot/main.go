@@ -163,6 +163,10 @@ func run(configPath string) error {
 		Audit:      auditLog,
 	})
 
+	// A background job's prompt outlives the turn that raised it, so the answer
+	// is handled here rather than by a waiting goroutine.
+	approvals.OnSettled(bot.OnApprovalSettled)
+
 	if jobManager != nil {
 		var analyst jobs.Analyst
 		if cfg.Jobs.AnalyseResults {
@@ -238,6 +242,7 @@ func run(configPath string) error {
 	}
 
 	go expirePairings(ctx, store, log)
+	go sweepApprovals(ctx, approvals, log)
 
 	if jobWorker != nil {
 		go func() {
@@ -271,6 +276,24 @@ func shutdown(server *http.Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
+}
+
+// sweepApprovals expires approvals nobody is waiting on. A turn blocked in
+// Wait times itself out, but a background job's prompt has no waiter, so its
+// deadline has to be enforced from outside.
+func sweepApprovals(ctx context.Context, approvals *security.ApprovalManager, log *slog.Logger) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if n := approvals.Sweep(ctx); n > 0 {
+				log.Info("expired approvals", "count", n)
+			}
+		}
+	}
 }
 
 // openJobQueue connects the job queue. RabbitMQ is the real path; the

@@ -145,6 +145,12 @@ func (m *Manager) Enqueue(ctx context.Context, job *Job, approvalID string) erro
 	return nil
 }
 
+// Attach persists a change made to a job before it is queued, such as the
+// approval that gates it.
+func (m *Manager) Attach(ctx context.Context, job *Job) error {
+	return m.store.UpdateJob(ctx, job)
+}
+
 // Settle closes a job that never ran, such as one the user rejected.
 func (m *Manager) Settle(ctx context.Context, job *Job, status, reason string) error {
 	job.Status = status
